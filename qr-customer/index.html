@@ -185,6 +185,11 @@
     .viewfinder .br { bottom: 0; right: 0; border-left: 0; border-top: 0; border-radius: 0 0 22px 0; }
     .viewfinder .laser { position: absolute; left: 14px; right: 14px; height: 2px; background: var(--olive); box-shadow: 0 0 14px 3px rgba(163,173,50,.7); animation: laser 2.2s ease-in-out infinite; }
     .viewfinder .qr-ghost { position: absolute; inset: 50px; opacity: .15; color: #fff; }
+    .viewfinder video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: none; }
+    .viewfinder.live video { display: block; }
+    .viewfinder.live .qr-ghost { display: none; }
+    .viewfinder .corner, .viewfinder .laser { z-index: 1; }
+    .cam-retry { margin-top: 10px; color: var(--olive); font-weight: 600; font-size: 13px; text-decoration: underline; display: none; }
     @keyframes laser { 0%,100% { top: 16px; } 50% { top: calc(100% - 18px); } }
     .scan-wrap p { color: #B7C4D1; font-size: 12.5px; }
     .or { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 12px; margin: 22px 0 16px; }
@@ -540,12 +545,14 @@
     <section class="screen" id="screen-scan">
       <div class="scan-wrap">
         <div style="font-weight:600;font-size:16px">Scan Product QR Code</div>
-        <div class="viewfinder" onclick="simulateScan()">
+        <div class="viewfinder" id="viewfinder" onclick="if (!camStream) simulateScan()">
+          <video id="camVideo" playsinline muted autoplay></video>
           <span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
           <svg class="qr-ghost" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v.01M14 20h.01M17 20h4v-3"/></svg>
           <span class="laser"></span>
         </div>
-        <p>Align the QR code inside the frame.<br/>Tap the frame to simulate a scan (demo).</p>
+        <p id="camMsg">Align the QR code inside the frame.<br/>Tap the frame to simulate a scan (demo).</p>
+        <button class="cam-retry" id="camRetry" onclick="startCamera()">Allow camera access</button>
       </div>
 
       <div class="pad">
@@ -755,6 +762,8 @@
   </div>
   <div class="toast" id="toast"></div>
 
+  <!-- QR decoder fallback for browsers without BarcodeDetector (e.g. iOS Safari) -->
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
   <script>
     /* ============================================================
        Demo data — replace with API response from the QR lookup.
@@ -876,6 +885,7 @@
       if (v === 'product') renderProduct(arg);
       if (v === 'profile') renderProfile();
       if (v === 'scan' && arg === 'manual') setTimeout(() => $('#qrInput').focus(), 250);
+      if (v === 'scan' && arg !== 'manual') startCamera(); else stopCamera();
     }
     window.addEventListener('hashchange', route);
     $$('.bottom-nav button').forEach(b => b.addEventListener('click', () => go(b.dataset.nav)));
@@ -987,6 +997,82 @@
     }
     $('#qrInput').addEventListener('keydown', e => { if (e.key === 'Enter') submitQR(); });
     $('#qrInput').addEventListener('input', () => $('#qrField').classList.remove('invalid'));
+
+    /* ---------- Camera QR scanning ---------- */
+    let camStream = null, camLoop = null, detector = null;
+    const camCanvas = document.createElement('canvas');
+    const camCtx = camCanvas.getContext('2d', { willReadFrequently: true });
+
+    function setCamMsg(html, showRetry) {
+      $('#camMsg').innerHTML = html;
+      $('#camRetry').style.display = showRetry ? 'inline-block' : 'none';
+    }
+
+    async function startCamera() {
+      if (camStream) return;
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setCamMsg('Camera not available here (needs HTTPS).<br/>Tap the frame to simulate a scan, or enter the code below.', false);
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+        if (current.view !== 'scan') { stream.getTracks().forEach(t => t.stop()); return; } // user left while prompt was open
+        camStream = stream;
+        const video = $('#camVideo');
+        video.srcObject = stream;
+        await video.play().catch(() => {});
+        $('#viewfinder').classList.add('live');
+        setCamMsg('Align the QR code inside the frame.', false);
+        if ('BarcodeDetector' in window) {
+          try { detector = new BarcodeDetector({ formats: ['qr_code'] }); } catch { detector = null; }
+        }
+        scanFrame();
+      } catch (err) {
+        const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
+        setCamMsg(denied
+          ? 'Camera permission was denied.<br/>Allow access, or enter the QR code number below.'
+          : 'Could not open the camera.<br/>Enter the QR code number below instead.', denied);
+      }
+    }
+
+    function stopCamera() {
+      cancelAnimationFrame(camLoop); camLoop = null;
+      if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
+      const video = $('#camVideo'); if (video) video.srcObject = null;
+      $('#viewfinder')?.classList.remove('live');
+    }
+
+    async function scanFrame() {
+      if (!camStream) return;
+      const video = $('#camVideo');
+      let code = null;
+      if (video.readyState >= 2) {
+        try {
+          if (detector) {
+            const found = await detector.detect(video);
+            if (found.length) code = found[0].rawValue;
+          } else if (window.jsQR) {
+            camCanvas.width = video.videoWidth; camCanvas.height = video.videoHeight;
+            camCtx.drawImage(video, 0, 0);
+            const img = camCtx.getImageData(0, 0, camCanvas.width, camCanvas.height);
+            const r = jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
+            if (r) code = r.data;
+          }
+        } catch { /* ignore a bad frame */ }
+      }
+      if (code) { onQRDetected(code); return; }
+      camLoop = requestAnimationFrame(scanFrame);
+    }
+
+    async function onQRDetected(raw) {
+      stopCamera();
+      if (navigator.vibrate) navigator.vibrate(80);
+      // QR may contain a URL (e.g. https://.../#scan/BRL2026GS03981) or the bare code
+      const code = (raw.trim().match(/[A-Z0-9]{6,}$/i) || [raw.trim()])[0];
+      toast('QR detected');
+      const p = await lookup(code);
+      showResult(p, code);
+    }
 
     function simulateScan() {
       toast('Scanning…');
